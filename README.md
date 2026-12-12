@@ -1,6 +1,6 @@
-# Win Mouse Highlighter
+# Windows Mouse Highlighter
 
-<!-- Write your description here. -->
+<!-- I modernized a legacy macOS mouse highlighter originally written in Swift by rebuilding it from scratch using Rust and egui. It is currently working and left in this state for now, though it remains open for future improvements and new features. Feel free to fork or build upon it. -->
 
 A lightweight Windows app that highlights the mouse cursor and animates clicks, built for screen recordings, presentations and demos. A Windows take on [mac-mouse-highlighter](https://github.com/nikhilbhansali/mac-mouse-highlighter), written in Rust with egui.
 
