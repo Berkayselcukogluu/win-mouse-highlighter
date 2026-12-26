@@ -125,20 +125,38 @@ fn path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        fs::read_to_string(path())
+        Self::try_load_from(&path()).unwrap_or_default()
+    }
+
+    /// Attempt to read and parse settings without silently resetting to defaults on a transient I/O error.
+    pub fn try_load() -> Option<Self> {
+        Self::try_load_from(&path())
+    }
+
+    pub fn try_load_from(p: &std::path::Path) -> Option<Self> {
+        fs::read_to_string(p)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let p = path();
+        let _ = self.save_to(&path());
+    }
+
+    /// Atomically write settings via a sibling temporary file + rename to prevent torn reads across processes.
+    pub fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(p, json);
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+        fs::write(&tmp, json)?;
+        if let Err(e) = fs::rename(&tmp, p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
+        Ok(())
     }
 
     pub fn modified() -> Option<SystemTime> {
@@ -159,5 +177,49 @@ pub fn set_autostart(enable: bool) {
         }
     } else {
         let _ = key.delete_value(APP_NAME);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_atomic_save_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wmh_test_{}", std::process::id()));
+        let file = dir.join("settings.json");
+        let custom = Settings {
+            enabled: false,
+            style: HighlightStyle::Ring,
+            click_effect: ClickEffect::ShrinkBounce,
+            size: 96.0,
+            opacity: 0.75,
+            target_fps: 30,
+            ..Settings::default()
+        };
+
+        custom.save_to(&file).expect("save_to should succeed");
+        let loaded = Settings::try_load_from(&file).expect("try_load_from should parse saved JSON");
+        assert_eq!(custom, loaded);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_json_uses_defaults() {
+        let parsed: Settings = serde_json::from_str(r#"{"size": 120.0, "style": "Pulse"}"#)
+            .expect("partial JSON should deserialize");
+        assert_eq!(parsed.size, 120.0);
+        assert_eq!(parsed.style, HighlightStyle::Pulse);
+        assert_eq!(parsed.target_fps, Settings::default().target_fps);
+        assert!(parsed.enabled);
+    }
+
+    #[test]
+    fn pulse_parameters_are_positive_and_ordered() {
+        assert!(PulseSpeed::Slow.frequency() < PulseSpeed::Medium.frequency());
+        assert!(PulseSpeed::Medium.frequency() < PulseSpeed::Fast.frequency());
+        assert!(PulseIntensity::Subtle.variation() < PulseIntensity::Moderate.variation());
+        assert!(PulseIntensity::Moderate.variation() < PulseIntensity::Strong.variation());
     }
 }

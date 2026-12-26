@@ -54,9 +54,11 @@ fn radial(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, stops: &[(f32, Color)]) {
     ) else {
         return;
     };
-    let mut paint = Paint::default();
-    paint.shader = shader;
-    paint.anti_alias = true;
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
     if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
@@ -293,6 +295,48 @@ impl Renderer {
                 if progress < 0.4 {
                     stroke_circle(pm, c.x, c.y, r - 1.0 * scale, 2.0 * scale, rgba(s.color, alpha * 0.8));
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_visible_pixels(pm: &Pixmap) -> bool {
+        let (chunks, _) = pm.data().as_chunks::<4>();
+        chunks.iter().any(|px| px[3] > 0)
+    }
+
+    #[test]
+    fn easing_bounds() {
+        assert!((ease_out_quad(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_quad(1.0) - 1.0).abs() < 1e-6);
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
+        assert_eq!(ease_out_elastic(0.0), 0.0);
+        assert_eq!(ease_out_elastic(1.0), 1.0);
+    }
+
+    #[test]
+    fn all_highlight_styles_and_click_effects_render_pixels() {
+        let mut renderer = Renderer::default();
+        let click = [Click { x: 100.0, y: 100.0, button: Button::Left, age: 0.1 }];
+        for &style in HighlightStyle::ALL {
+            for &effect in ClickEffect::ALL {
+                let mut pm = Pixmap::new(200, 200).expect("valid pixmap");
+                let settings = Settings {
+                    style,
+                    click_effect: effect,
+                    ..Settings::default()
+                };
+                renderer.advance(0.05, &settings);
+                renderer.draw(&mut pm, &settings, Some((100.0, 100.0)), &click, 1.0);
+                assert!(
+                    has_visible_pixels(&pm),
+                    "expected visible pixels for style={style:?}, effect={effect:?}"
+                );
             }
         }
     }

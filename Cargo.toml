@@ -2,7 +2,12 @@
 name = "win-mouse-highlighter"
 version = "0.1.0"
 edition = "2021"
+description = "Lightweight multi-monitor, DPI-aware Windows cursor highlighter with click effects and live-preview settings"
+repository = "https://github.com/Berkayselcukogluu/win-mouse-highlighter"
+readme = "README.md"
 license = "MIT"
+keywords = ["windows", "cursor", "highlighter", "overlay", "egui"]
+categories = ["gui", "os::windows-apis"]
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }

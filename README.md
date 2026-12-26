@@ -1,21 +1,26 @@
 # Windows Mouse Highlighter
 
-I modernized a legacy macOS mouse highlighter originally written in Swift by rebuilding it from scratch using Rust and egui library. It is currently working and left in this state for now, though it remains open for future improvements and new features. Feel free to fork or build upon it.
+A lightweight, multi-monitor, DPI-aware Windows cursor highlighter built with Rust, Win32 API, `tiny-skia`, and `egui`.
 
 ## Features
 
 - **Highlight styles:** Circle, Spotlight, Ring, Crosshair, Pulse
 - **Click effects:** Ripple, Color Flash, Shrink & Bounce
-- Customizable color, size, opacity and per-style options
-- Works across multiple monitors and DPI settings
-- System tray menu, live-preview settings window, launch at login
-- Toggle anytime with `Ctrl+Alt+Shift+H`
+- Customizable color, size, opacity, and per-style options
+- Multi-monitor and per-monitor DPI support
+- System tray menu, live-preview settings window, and optional launch at login
+- Global hotkey toggle: `Ctrl+Alt+Shift+H`
 
-## Build
+## Download
 
-Requires [Rust](https://rustup.rs) and the Visual Studio Build Tools (C++ workload).
+Download the latest standalone Windows executable from the [GitHub Releases](https://github.com/Berkayselcukogluu/win-mouse-highlighter/releases) page.
+
+## Build from Source
+
+Requires [Rust](https://rustup.rs) and the Visual Studio Build Tools (Desktop development with C++).
 
 ```powershell
+cargo test
 cargo build --release
 ```
 
@@ -23,7 +28,7 @@ The executable is created at `target\release\win-mouse-highlighter.exe`.
 
 ## Usage
 
-Run the executable. It lives in the system tray; right-click the tray icon to toggle the highlighter, change style or effect, or open **Settings**. Settings are stored in `%APPDATA%\WinMouseHighlighter\settings.json`.
+Run `win-mouse-highlighter.exe`. The app lives in the system tray — right-click the tray icon to toggle the highlighter, switch styles or click effects, or open **Settings**. Configuration is stored at `%APPDATA%\WinMouseHighlighter\settings.json`.
 
 ## License
 

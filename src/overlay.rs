@@ -27,6 +27,7 @@ use windows::{
 
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
+const WM_REBUILD_MONITORS: u32 = WM_APP + 1;
 
 struct Monitor {
     hwnd: HWND,
@@ -35,9 +36,11 @@ struct Monitor {
     pixmap: Pixmap,
     dc: HDC,
     bitmap: HBITMAP,
+    old_bitmap: HGDIOBJ,
     bits: *mut u8,
     nonempty: bool,
     visible: bool,
+    prev_dirty: Option<(u32, u32, u32, u32)>,
 }
 
 impl Monitor {
@@ -45,22 +48,53 @@ impl Monitor {
         self.rect.right - self.rect.left
     }
 
+    fn height(&self) -> i32 {
+        self.rect.bottom - self.rect.top
+    }
+
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.rect.left && x < self.rect.right && y >= self.rect.top && y < self.rect.bottom
     }
 
-    fn present(&mut self, screen: HDC) {
+    fn clear_region(&mut self, region: Option<(u32, u32, u32, u32)>) {
+        let Some((x0, y0, x1, y1)) = region else {
+            self.pixmap.fill(tiny_skia::Color::TRANSPARENT);
+            return;
+        };
+        let stride = self.pixmap.width() as usize * 4;
+        let data = self.pixmap.data_mut();
+        let row_start = x0 as usize * 4;
+        let row_end = x1 as usize * 4;
+        for y in y0 as usize..y1 as usize {
+            let offset = y * stride;
+            data[offset + row_start..offset + row_end].fill(0);
+        }
+    }
+
+    fn present(&mut self, screen: HDC, region: Option<(u32, u32, u32, u32)>) {
+        let w = self.pixmap.width() as usize;
+        let h = self.pixmap.height() as usize;
         let n = self.pixmap.data().len();
         let src = self.pixmap.data();
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, n) };
-        for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+
+        let (x0, y0, x1, y1) = region.unwrap_or((0, 0, w as u32, h as u32));
+        let stride = w * 4;
+        for y in y0 as usize..y1 as usize {
+            let row_off = y * stride + x0 as usize * 4;
+            let row_len = (x1 - x0) as usize * 4;
+            let (dst_chunks, _) = dst[row_off..row_off + row_len].as_chunks_mut::<4>();
+            let (src_chunks, _) = src[row_off..row_off + row_len].as_chunks::<4>();
+            for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
         }
+
         let pos = POINT { x: self.rect.left, y: self.rect.top };
-        let size = SIZE { cx: self.width(), cy: self.rect.bottom - self.rect.top };
+        let size = SIZE { cx: self.width(), cy: self.height() };
         let origin = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -94,16 +128,77 @@ impl Monitor {
             }
             self.visible = false;
             self.nonempty = false;
+            self.prev_dirty = None;
         }
     }
+}
 
-    fn destroy(&mut self) {
+impl Drop for Monitor {
+    fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
-            let _ = DeleteDC(self.dc);
+            if !self.old_bitmap.is_invalid() {
+                SelectObject(self.dc, self.old_bitmap);
+            }
             let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
         }
     }
+}
+
+fn union_rect(
+    a: Option<(u32, u32, u32, u32)>,
+    b: Option<(u32, u32, u32, u32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn compute_dirty_rect(
+    w: u32,
+    h: u32,
+    s: &Settings,
+    local_cursor: Option<(f32, f32)>,
+    clicks: &[Click],
+    scale: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    // Generous margin covering largest ring glow, crosshair, pulse expansion, and click ripples (2x size).
+    let max_radius = (s.size * 2.2)
+        .max(s.crosshair_length * 0.6 + s.crosshair_thickness * 4.0)
+        .max(s.size * 0.6 + s.ring_thickness * 5.0)
+        * scale
+        + 16.0;
+
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    let mut include = |x: f32, y: f32, r: f32| {
+        let bx0 = (x - r).clamp(0.0, w as f32);
+        let by0 = (y - r).clamp(0.0, h as f32);
+        let bx1 = (x + r).clamp(0.0, w as f32);
+        let by1 = (y + r).clamp(0.0, h as f32);
+        bounds = Some(match bounds {
+            Some((x0, y0, x1, y1)) => (x0.min(bx0), y0.min(by0), x1.max(bx1), y1.max(by1)),
+            None => (bx0, by0, bx1, by1),
+        });
+    };
+
+    if let Some((cx, cy)) = local_cursor {
+        include(cx, cy, max_radius);
+    }
+    for c in clicks {
+        include(c.x, c.y, max_radius);
+    }
+
+    bounds.and_then(|(x0, y0, x1, y1)| {
+        let ux0 = x0.floor() as u32;
+        let uy0 = y0.floor() as u32;
+        let ux1 = (x1.ceil() as u32).min(w);
+        let uy1 = (y1.ceil() as u32).min(h);
+        (ux1 > ux0 && uy1 > uy0).then_some((ux0, uy0, ux1, uy1))
+    })
 }
 
 struct Effect {
@@ -129,7 +224,23 @@ struct App {
     last_topmost: Instant,
     last_cursor: (i32, i32),
     dirty: bool,
+    rebuild_pending: bool,
     interval: u32,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.monitors.clear();
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        unsafe {
+            if !self.screen.is_invalid() {
+                ReleaseDC(None, self.screen);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -163,14 +274,18 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER | WM_HOTKEY | WM_DISPLAYCHANGE => {
+        WM_TIMER | WM_HOTKEY | WM_DISPLAYCHANGE | WM_REBUILD_MONITORS => {
             APP.with(|a| {
                 if let Ok(mut guard) = a.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         match msg {
                             WM_TIMER => app.tick(),
                             WM_HOTKEY => app.toggle(),
-                            _ => app.rebuild_monitors(),
+                            WM_DISPLAYCHANGE => app.schedule_rebuild(),
+                            _ => {
+                                app.rebuild_pending = false;
+                                app.rebuild_monitors();
+                            }
                         }
                     }
                 }
@@ -214,15 +329,22 @@ impl App {
             last_topmost: Instant::now(),
             last_cursor: (i32::MIN, i32::MIN),
             dirty: true,
+            rebuild_pending: false,
         };
         app.rebuild_monitors();
         app
     }
 
-    fn rebuild_monitors(&mut self) {
-        for m in &mut self.monitors {
-            m.destroy();
+    fn schedule_rebuild(&mut self) {
+        if !self.rebuild_pending {
+            self.rebuild_pending = true;
+            unsafe {
+                let _ = PostMessageW(self.controller, WM_REBUILD_MONITORS, WPARAM(0), LPARAM(0));
+            }
         }
+    }
+
+    fn rebuild_monitors(&mut self) {
         self.monitors.clear();
         let mut list: Vec<(HMONITOR, RECT)> = Vec::new();
         unsafe {
@@ -289,11 +411,16 @@ impl App {
             self.last_check = now;
             let m = Settings::modified();
             if m != self.mtime {
-                self.mtime = m;
-                self.settings = Settings::load();
-                self.sync_tray();
-                self.apply_interval();
-                self.dirty = true;
+                if let Some(loaded) = Settings::try_load() {
+                    self.mtime = m;
+                    self.settings = loaded;
+                    self.sync_tray();
+                    self.apply_interval();
+                    for mon in &mut self.monitors {
+                        mon.prev_dirty = None;
+                    }
+                    self.dirty = true;
+                }
             }
         }
 
@@ -386,13 +513,31 @@ impl App {
             if !needs && !m.nonempty {
                 continue;
             }
-            m.pixmap.fill(tiny_skia::Color::TRANSPARENT);
+            let local = on.then(|| ((cursor.0 - m.rect.left) as f32, (cursor.1 - m.rect.top) as f32));
+            let cur_dirty = if spotlight {
+                None
+            } else {
+                compute_dirty_rect(
+                    m.pixmap.width(),
+                    m.pixmap.height(),
+                    &self.settings,
+                    local,
+                    &clicks,
+                    m.scale,
+                )
+            };
+            let update_region = if spotlight || (m.nonempty && m.prev_dirty.is_none()) {
+                None
+            } else {
+                union_rect(m.prev_dirty, cur_dirty)
+            };
+            m.clear_region(update_region);
             if needs {
-                let local = on.then(|| ((cursor.0 - m.rect.left) as f32, (cursor.1 - m.rect.top) as f32));
                 self.renderer.draw(&mut m.pixmap, &self.settings, local, &clicks, m.scale);
             }
             m.nonempty = needs;
-            m.present(self.screen);
+            m.prev_dirty = if spotlight { None } else { cur_dirty };
+            m.present(self.screen, update_region);
         }
     }
 }
@@ -424,6 +569,10 @@ fn create_monitor(rect: RECT, scale: f32) -> Option<Monitor> {
         )
         .ok()?;
         let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -437,18 +586,30 @@ fn create_monitor(rect: RECT, scale: f32) -> Option<Monitor> {
             ..Default::default()
         };
         let mut bits: *mut c_void = null_mut();
-        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        SelectObject(dc, bitmap);
+        let Ok(bitmap) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            let _ = DestroyWindow(hwnd);
+            return None;
+        };
+        let Some(pixmap) = Pixmap::new(w as u32, h as u32) else {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            let _ = DestroyWindow(hwnd);
+            return None;
+        };
+        let old_bitmap = SelectObject(dc, bitmap);
         Some(Monitor {
             hwnd,
             rect,
             scale,
-            pixmap: Pixmap::new(w as u32, h as u32)?,
+            pixmap,
             dc,
             bitmap,
+            old_bitmap,
             bits: bits as *mut u8,
             nonempty: false,
             visible: false,
+            prev_dirty: None,
         })
     }
 }
@@ -456,8 +617,11 @@ fn create_monitor(rect: RECT, scale: f32) -> Option<Monitor> {
 pub fn run() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CreateMutexW(None, true, w!("Local\\WinMouseHighlighterSingleton"));
+        let mutex = CreateMutexW(None, true, w!("Local\\WinMouseHighlighterSingleton")).ok();
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(m) = mutex {
+                let _ = CloseHandle(m);
+            }
             return;
         }
         let hinst = GetModuleHandleW(None).expect("module handle");
@@ -508,11 +672,11 @@ pub fn run() {
         }
         let _ = UnregisterHotKey(controller, HOTKEY_ID);
         APP.with(|a| {
-            if let Some(mut app) = a.borrow_mut().take() {
-                for m in &mut app.monitors {
-                    m.destroy();
-                }
-            }
+            let _ = a.borrow_mut().take();
         });
+        let _ = DestroyWindow(controller);
+        if let Some(m) = mutex {
+            let _ = CloseHandle(m);
+        }
     }
 }

@@ -3,8 +3,10 @@ use crate::{
     settings::*,
 };
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
+
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -18,6 +20,8 @@ struct SettingsApp {
     tab: Tab,
     renderer: Renderer,
     texture: Option<TextureHandle>,
+    preview_pixmap: Option<Pixmap>,
+    pending_save_at: Option<Instant>,
     start: Instant,
     last_frame: Instant,
 }
@@ -40,6 +44,8 @@ pub fn run() {
                 tab: Tab::General,
                 renderer: Renderer::default(),
                 texture: None,
+                preview_pixmap: None,
+                pending_save_at: None,
                 start: Instant::now(),
                 last_frame: Instant::now(),
             }))
@@ -116,8 +122,16 @@ impl SettingsApp {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 120.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
-        let (w, h) = ((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
-        let Some(mut pm) = Pixmap::new(w.max(1), h.max(1)) else { return };
+        let (w, h) = (((rect.width() * ppp) as u32).max(1), ((rect.height() * ppp) as u32).max(1));
+        let needs_alloc = self
+            .preview_pixmap
+            .as_ref()
+            .is_none_or(|pm| pm.width() != w || pm.height() != h);
+        if needs_alloc {
+            self.preview_pixmap = Pixmap::new(w, h);
+        }
+        let Some(pm) = self.preview_pixmap.as_mut() else { return };
+        pm.fill(tiny_skia::Color::TRANSPARENT);
 
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -133,20 +147,24 @@ impl SettingsApp {
         let cycle = self.settings.effect_duration + 0.8;
         let clicks = [Click { x: center.0, y: center.1, button: Button::Left, age: t % cycle }];
         self.renderer
-            .draw(&mut pm, &self.settings, Some(center), &clicks, ppp);
+            .draw(pm, &self.settings, Some(center), &clicks, ppp);
 
         let image = ColorImage::from_rgba_premultiplied([w as usize, h as usize], pm.data());
-        let tex = self
-            .texture
-            .get_or_insert_with(|| ui.ctx().load_texture("preview", image.clone(), TextureOptions::LINEAR));
-        tex.set(image, TextureOptions::LINEAR);
-        ui.painter().image(
-            tex.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        ui.ctx().request_repaint();
+        match &mut self.texture {
+            Some(tex) => tex.set(image, TextureOptions::LINEAR),
+            None => {
+                self.texture = Some(ui.ctx().load_texture("preview", image, TextureOptions::LINEAR));
+            }
+        }
+        if let Some(tex) = &self.texture {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 }
 
@@ -174,7 +192,22 @@ impl eframe::App for SettingsApp {
         if self.settings != before {
             if self.settings.launch_at_login != before.launch_at_login {
                 set_autostart(self.settings.launch_at_login);
+                self.settings.save();
+                self.pending_save_at = None;
+            } else {
+                self.pending_save_at = Some(Instant::now());
             }
+        }
+        if let Some(changed_at) = self.pending_save_at {
+            if changed_at.elapsed() >= SAVE_DEBOUNCE {
+                self.settings.save();
+                self.pending_save_at = None;
+            }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.pending_save_at.take().is_some() {
             self.settings.save();
         }
     }
